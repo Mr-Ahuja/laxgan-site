@@ -80,6 +80,14 @@ class RiskGuard:
 
         return RiskAction.NONE
 
+    @property
+    def max_daily_loss(self) -> float:
+        return self._max_daily_loss
+
+    @property
+    def squareoff_time_str(self) -> str:
+        return self._squareoff_time.strftime("%H:%M")
+
     def update_unrealised(self, state: RiskState, pnl: float) -> None:
         state.unrealised_pnl = pnl
 

@@ -23,6 +23,7 @@ from kiteconnect import KiteTicker
 from core.events import Event, bus
 from core.logging import get_logger
 from engine.data.types import TickData
+from engine.event_types import MarketTickPayload
 
 if TYPE_CHECKING:
     pass
@@ -115,7 +116,7 @@ class EngineTicker:
                 log.warning("tick_parse_error", error=str(exc))
                 continue
             asyncio.run_coroutine_threadsafe(
-                bus.publish(Event(kind="market_tick", payload={"tick": tick})),
+                bus.publish(Event(kind="market_tick", payload=MarketTickPayload(tick=tick))),
                 self._loop,
             )
 

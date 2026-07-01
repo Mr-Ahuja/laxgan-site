@@ -1,10 +1,12 @@
-"""Engine control API — start, stop, kill-switch, status, and SAFE-mode reconciliation.
+"""Engine control API — thin routes that delegate to services.engine_service.
 
-All mutation endpoints require:
-  - Valid JWT session (current_user)
-  - Double-submit CSRF token (require_csrf)
+All mutation endpoints require a valid JWT session (current_user) and a
+double-submit CSRF token (require_csrf).  Kill additionally needs X-Kill-Token.
 
-Kill-switch additionally requires the kill_token header for an extra auth layer.
+New endpoints vs original:
+  GET  /engine/status           — now includes phase, halted, kite_connected
+  GET  /engine/preflight        — readiness checklist before live start (#2)
+  GET  /engine/strategies/{n}/profile — parsed strategy profile (#8)
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from core.errors import ValidationError as AppValidationError
 from core.schemas import ApiResponse
 from core.security import current_user, require_csrf
 from db.base import get_session
-from engine.runner import create_runner, get_engine_state
+from engine.runner import get_engine_state
 
 router = APIRouter(tags=["engine"])
 
@@ -27,40 +29,78 @@ router = APIRouter(tags=["engine"])
 # ── Request schemas ────────────────────────────────────────────────────────────
 
 class EngineStartIn(BaseModel):
-    strategy: str               # "module.ClassName" e.g. "ema_crossover.Strategy"
-    mode: str = "paper"         # paper | live | backtest
+    strategy: str
+    mode: str = "paper"
     params: dict[str, Any] = {}
 
 
 class ReconcileAdoptIn(BaseModel):
-    side: str                   # BUY | SELL
+    side: str
     qty: int
     avg_price: float
 
 
-# ── Strategies discovery ──────────────────────────────────────────────────────
+# ── Strategy discovery ─────────────────────────────────────────────────────────
 
 @router.get("/strategies")
 async def list_strategies(user: str = Depends(current_user)) -> ApiResponse:
-    """Return all BaseStrategy subclasses found in the strategies/ package."""
     from engine.strategy.loader import discover_strategies
     found = discover_strategies()
     return ApiResponse(data={"strategies": list(found.keys())})
 
 
-# ── Status ─────────────────────────────────────────────────────────────────────
+# ── Strategy profile (#8) ──────────────────────────────────────────────────────
+
+@router.get("/strategies/{strategy_name:path}/profile")
+async def get_strategy_profile(
+    strategy_name: str,
+    user: str = Depends(current_user),
+) -> ApiResponse:
+    from engine.strategy.loader import StrategyLoadError
+    from services.engine_service import strategy_profile
+    try:
+        return ApiResponse(data=strategy_profile(strategy_name))
+    except StrategyLoadError as exc:
+        raise AppValidationError(str(exc)) from exc
+
+
+# ── Status (#1) ────────────────────────────────────────────────────────────────
 
 @router.get("/status")
-async def engine_status(user: str = Depends(current_user)) -> ApiResponse:
+async def engine_status(
+    user: str = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> ApiResponse:
+    import services.kite_service as kite_svc
     s = get_engine_state()
+    kite = await kite_svc.status(session)
+
+    # Compute the explicit phase — engine state alone gives idle/running/safe/halted;
+    # we layer in Kite connection to distinguish kite_connected from idle.
+    phase = s.phase
+    if phase == "idle" and kite["connected"]:
+        phase = "kite_connected"
+
     return ApiResponse(data={
-        "running": s.running,
-        "mode": s.mode,
-        "strategy": s.strategy_name,
-        "run_id": s.run_id,
-        "safe_mode": s.safe_mode,
-        "safe_mode_reason": s.safe_mode_reason,
+        **s.snapshot(),
+        "phase": phase,
+        "kite_connected": kite["connected"],
     })
+
+
+# ── Preflight (#2) ─────────────────────────────────────────────────────────────
+
+@router.get("/preflight")
+async def engine_preflight(
+    mode: str = "live",
+    strategy: str = "",
+    user: str = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> ApiResponse:
+    """Return a structured readiness checklist for the given mode + strategy."""
+    from services.engine_service import preflight_checks
+    result = await preflight_checks(mode=mode, strategy_name=strategy, session=session)
+    return ApiResponse(data=result)
 
 
 # ── Start ──────────────────────────────────────────────────────────────────────
@@ -79,35 +119,15 @@ async def engine_start(
     if body.mode not in ("paper", "live", "backtest"):
         raise AppValidationError(f"Invalid mode: {body.mode!r}")
 
-    runner = await create_runner(
+    from services.engine_service import start_engine
+    result = await start_engine(
         strategy_name=body.strategy,
         mode=body.mode,
         params=body.params or None,
+        session=session,
+        background_tasks=background_tasks,
     )
-    await runner.start()
-
-    async def _run_loop():
-        """Runs in background — subscribes to ticker events and feeds the runner."""
-        from core.events import bus
-        try:
-            async for event in bus.subscribe():
-                # market_tick / market_candle carry the raw dataclass from the data
-                # feed (ticker / aggregator). The runner's own "tick" broadcast (for the
-                # browser WS) uses a different kind and is intentionally NOT consumed here.
-                if event.kind == "market_tick":
-                    if runner._stopping.is_set():
-                        break
-                    await runner.on_tick(event.payload["tick"])
-                elif event.kind == "market_candle":
-                    await runner.on_candle(event.payload["candle"])
-                elif event.kind in ("engine_stopped", "kill_switch"):
-                    break
-        except Exception as exc:
-            from core.logging import get_logger
-            get_logger(__name__).error("runner_loop_error", error=str(exc))
-
-    background_tasks.add_task(_run_loop)
-    return ApiResponse(data={"started": True, "run_id": s.run_id, "mode": body.mode})
+    return ApiResponse(data=result)
 
 
 # ── Stop ───────────────────────────────────────────────────────────────────────
@@ -117,11 +137,12 @@ async def engine_stop(
     user: str = Depends(current_user),
     _csrf: None = Depends(require_csrf),
 ) -> ApiResponse:
-    s = get_engine_state()
-    if not s.running or s.runner is None:
-        raise AppValidationError("Engine is not running.")
-    await s.runner.stop(reason="manual")
-    return ApiResponse(data={"stopped": True})
+    from services.engine_service import stop_engine
+    try:
+        result = await stop_engine(reason="manual")
+    except ValueError as exc:
+        raise AppValidationError(str(exc)) from exc
+    return ApiResponse(data=result)
 
 
 # ── Kill-switch ────────────────────────────────────────────────────────────────
@@ -132,16 +153,14 @@ async def engine_kill(
     _csrf: None = Depends(require_csrf),
     x_kill_token: str | None = Header(default=None, alias="X-Kill-Token"),
 ) -> ApiResponse:
-    from core.config import get_settings
-    cfg = get_settings()
-    if x_kill_token != cfg.kill_token:
-        raise HTTPException(status_code=403, detail="Invalid kill token")
-
-    s = get_engine_state()
-    if not s.running or s.runner is None:
-        raise AppValidationError("Engine is not running.")
-    await s.runner.kill()
-    return ApiResponse(data={"killed": True})
+    from services.engine_service import kill_engine
+    try:
+        result = await kill_engine(x_kill_token or "")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Invalid kill token") from exc
+    except ValueError as exc:
+        raise AppValidationError(str(exc)) from exc
+    return ApiResponse(data=result)
 
 
 # ── SAFE-mode reconciliation ───────────────────────────────────────────────────
@@ -183,7 +202,7 @@ async def engine_resume(
     return ApiResponse(data={"resumed": True})
 
 
-# ── Trade data queries (for cockpit position card) ────────────────────────────
+# ── Trade data queries ─────────────────────────────────────────────────────────
 
 @router.get("/trades")
 async def list_trades(
@@ -192,7 +211,6 @@ async def list_trades(
     user: str = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> ApiResponse:
-    """List trades for a run, optionally filtered by status."""
     from sqlalchemy import select
 
     from db.models import Trade
@@ -210,7 +228,8 @@ async def list_trades(
             "id": t.id, "symbol": t.symbol, "side": t.side, "qty": t.qty,
             "mode": t.mode, "entry_price": t.entry_price,
             "entry_at": t.entry_at.isoformat(), "status": t.status,
-            "exit_price": t.exit_price, "exit_at": t.exit_at.isoformat() if t.exit_at else None,
+            "exit_price": t.exit_price,
+            "exit_at": t.exit_at.isoformat() if t.exit_at else None,
             "pnl": t.pnl, "exit_reason": t.exit_reason,
         }
         for t in trades
@@ -223,7 +242,6 @@ async def get_trade_vars(
     user: str = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> ApiResponse:
-    """Latest pos.vars snapshot for a trade (key-value pairs for the UI table)."""
     import json
 
     from db.repositories import TradeVarRepository
@@ -236,11 +254,10 @@ async def get_trade_vars(
     return ApiResponse(data=[{"key": k, "value": v} for k, v in snap.items()])
 
 
-# ── Kite postback webhook (no auth — Kite calls this) ─────────────────────────
+# ── Kite postback webhook ──────────────────────────────────────────────────────
 
 @router.post("/postback")
 async def kite_postback(data: dict[str, Any]) -> dict:
-    """Kite sends order updates here. Forwarded to LiveBroker if running live."""
     s = get_engine_state()
     if s.running and s.mode == "live" and s.runner is not None:
         from engine.brokers.live import LiveBroker

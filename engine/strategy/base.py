@@ -61,6 +61,16 @@ class BaseStrategy:
     param_schema: dict[str, Any] = {}  # optional validation schema
     abstract: bool = False        # mark True on shared base classes; loader skips them
 
+    @classmethod
+    def profile(cls) -> dict[str, Any]:
+        """Return a machine-readable description of this strategy (#8)."""
+        return {
+            "instrument": cls.instrument,
+            "timeframe": cls.timeframe,
+            "params": dict(cls.params),
+            "param_schema": dict(cls.param_schema),
+        }
+
     # ── Engine-injected (set by loader before on_start) ───────────────────────
 
     _buffer: RollingBuffer

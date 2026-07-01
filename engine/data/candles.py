@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from core.events import Event, bus
 from core.logging import get_logger
 from engine.data.types import TIMEFRAME_MINUTES, CandleData, TickData
+from engine.event_types import MarketCandlePayload
 
 log = get_logger(__name__)
 
@@ -109,4 +110,4 @@ class MultiAggregator:
                 continue
             completed = agg.on_tick(tick)
             if completed is not None:
-                await bus.publish(Event(kind="market_candle", payload={"candle": completed}))
+                await bus.publish(Event(kind="market_candle", payload=MarketCandlePayload(candle=completed)))

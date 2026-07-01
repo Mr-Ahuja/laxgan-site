@@ -45,13 +45,52 @@ class EngineState:
         self.run_id: int | None = None
         self.safe_mode: bool = False
         self.safe_mode_reason: str | None = None
+        self.halted: bool = False
+        self.halt_reason: str | None = None
         self.runner: EngineRunner | None = None
+        # MarketDataRuntime held here so engine_service.stop() can shut it down
+        self.market_data: object | None = None
+
+    @property
+    def phase(self) -> str:
+        """Explicit machine state exposed to the API/UI."""
+        if self.safe_mode:
+            return "safe_mode"
+        if self.halted:
+            return "halted"
+        if self.running:
+            return f"running_{self.mode or 'paper'}"
+        return "idle"
+
+    def snapshot(self) -> dict:
+        return {
+            "running": self.running,
+            "mode": self.mode,
+            "strategy": self.strategy_name,
+            "run_id": self.run_id,
+            "safe_mode": self.safe_mode,
+            "safe_mode_reason": self.safe_mode_reason,
+            "halted": self.halted,
+            "halt_reason": self.halt_reason,
+            "phase": self.phase,
+        }
+
 
 _state = EngineState()
 
 
 def get_engine_state() -> EngineState:
     return _state
+
+
+def _select_broker(mode: str) -> BrokerBase:
+    """Return the correct broker for the given mode. Extracted for testability."""
+    if mode == "backtest":
+        return BacktestBroker()
+    if mode == "live":
+        from engine.brokers.live import LiveBroker
+        return LiveBroker()
+    return PaperBroker()
 
 
 # ── Runner ─────────────────────────────────────────────────────────────────────
@@ -158,13 +197,17 @@ class EngineRunner:
             if strategy._call_exit(tick, self._position):
                 await self._square_off(reason="strategy")
 
-        # 7. Publish live tick event for WebSocket
+        # 7. Publish live tick event for WebSocket (browser-facing, JSON dict)
         await bus.publish(Event("tick", {
             "token": tick.instrument_token,
             "ltp": tick.ltp,
             "ts": tick.ts.isoformat(),
             "pnl": self._position.pnl if self._position else 0.0,
             "in_position": self._position is not None,
+            "realised_pnl": self._risk_state.realised_pnl,
+            "daily_loss_halted": self._risk_state.daily_loss_halted,
+            "daily_loss_limit": self._risk_guard.max_daily_loss,
+            "squareoff_time": self._risk_guard.squareoff_time_str,
         }))
 
     async def on_candle(self, candle: CandleData) -> None:
@@ -191,8 +234,14 @@ class EngineRunner:
         self._strategy.on_stop()
         await self._broker.stop()
         await self._close_run(reason)
+
+        # Track halt vs clean stop so the API/UI can show the right phase
+        _halted = reason in ("daily_loss_halt",)
         _state.running = False
         _state.runner = None
+        if _halted:
+            _state.halted = True
+            _state.halt_reason = reason
         await bus.publish(Event("engine_stopped", {"reason": reason, "run_id": self._run_id}))
 
     async def kill(self) -> None:
@@ -426,15 +475,7 @@ async def create_runner(
             started_at=now_ist(),
         )
 
-    broker: BrokerBase
-    if mode == "backtest":
-        broker = BacktestBroker()
-    elif mode == "live":
-        from engine.brokers.live import LiveBroker
-        broker = LiveBroker()     # real Kite REST order placement
-    else:
-        broker = PaperBroker()    # paper: simulated fills
-
+    broker = _select_broker(mode)
     runner = EngineRunner(strategy=strategy, broker=broker, mode=mode, run_id=run.id)
 
     _state.running = True
@@ -442,5 +483,7 @@ async def create_runner(
     _state.strategy_name = strategy_name
     _state.run_id = run.id
     _state.safe_mode = False
+    _state.halted = False
+    _state.halt_reason = None
     _state.runner = runner
     return runner

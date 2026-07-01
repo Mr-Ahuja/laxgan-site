@@ -11,11 +11,12 @@ venv/
 # Secrets / local config
 .env
 
-# Database
+# Database / runtime storage (code lives in engine/data/, not here)
 *.db
 *.db-wal
 *.db-shm
-/data/          # runtime data dir at repo root — NOT engine/data (source code)
+/data/          # legacy default — kept in case existing deployments use it
+/storage/       # new default runtime dir (Settings.db_path = ./storage/trade.db)
 
 # Frontend
 dashboard/node_modules/
