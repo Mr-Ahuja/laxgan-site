@@ -27,17 +27,22 @@ def _metrics_from_trades(trades: list[Trade]) -> dict:
             "max_drawdown": 0.0, "largest_win": None, "largest_loss": None,
         }
 
-    pnls = [t.pnl for t in closed]
+    # closed is filtered to t.pnl is not None above; normalise to plain floats so the
+    # arithmetic below doesn't fight the float | None column type.
+    pnls: list[float] = [float(t.pnl) for t in closed]  # type: ignore[arg-type]
     wins = [p for p in pnls if p > 0]
     losses = [p for p in pnls if p <= 0]
     gross_profit = sum(wins) if wins else 0.0
     gross_loss = abs(sum(losses)) if losses else 0.0
 
     # Drawdown from cumulative equity (sorted by exit_at)
-    sorted_trades = sorted(closed, key=lambda t: t.exit_at or t.entry_at)
+    sorted_pnls = [
+        float(t.pnl)  # type: ignore[arg-type]
+        for t in sorted(closed, key=lambda t: t.exit_at or t.entry_at)
+    ]
     cum, peak, max_dd = 0.0, 0.0, 0.0
-    for t in sorted_trades:
-        cum += t.pnl  # type: ignore[operator]
+    for p in sorted_pnls:
+        cum += p
         if cum > peak:
             peak = cum
         dd = peak - cum

@@ -15,7 +15,7 @@ venv/
 *.db
 *.db-wal
 *.db-shm
-data/
+/data/          # runtime data dir at repo root — NOT engine/data (source code)
 
 # Frontend
 dashboard/node_modules/

@@ -138,7 +138,7 @@ async def run_backtest(backtest_id: int) -> None:
                     ts = ts.replace(tzinfo=UTC)
 
                 candle = CandleData(
-                    instrument_token=bt.symbol,
+                    instrument_token=instrument_token,
                     timeframe=bt.timeframe,
                     ts=ts,
                     open=float(raw["open"]),

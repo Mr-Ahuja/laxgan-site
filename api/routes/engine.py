@@ -91,35 +91,15 @@ async def engine_start(
         from core.events import bus
         try:
             async for event in bus.subscribe():
-                if event.kind == "tick":
-                    from datetime import datetime
-
-                    from engine.data.types import TickData
-                    payload = event.payload
-                    tick = TickData(
-                        instrument_token=payload["token"],
-                        ts=datetime.fromisoformat(payload["ts"]),
-                        ltp=payload["ltp"],
-                        qty=payload.get("qty", 0),
-                        volume=payload.get("volume", 0),
-                    )
+                # market_tick / market_candle carry the raw dataclass from the data
+                # feed (ticker / aggregator). The runner's own "tick" broadcast (for the
+                # browser WS) uses a different kind and is intentionally NOT consumed here.
+                if event.kind == "market_tick":
                     if runner._stopping.is_set():
                         break
-                    await runner.on_tick(tick)
-                elif event.kind == "candle":
-                    from datetime import datetime
-
-                    from engine.data.types import CandleData
-                    p = event.payload
-                    candle = CandleData(
-                        instrument_token=p["token"],
-                        timeframe=p["timeframe"],
-                        ts=datetime.fromisoformat(p["ts"]),
-                        open=p["open"], high=p["high"],
-                        low=p["low"], close=p["close"],
-                        volume=p["volume"], is_complete=True,
-                    )
-                    await runner.on_candle(candle)
+                    await runner.on_tick(event.payload["tick"])
+                elif event.kind == "market_candle":
+                    await runner.on_candle(event.payload["candle"])
                 elif event.kind in ("engine_stopped", "kill_switch"):
                     break
         except Exception as exc:

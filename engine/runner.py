@@ -396,7 +396,7 @@ class EngineRunner:
         async with async_session() as s:
             repo = RunRepository(s)
             status = "stopped" if reason in ("manual", "forced_squareoff") else "halted"
-            await repo.finish(self._run_id, status=status)
+            await repo.finish(self._run_id, status=status, stopped_at=now_ist())
 
 
 # ── Factory ───────────────────────────────────────────────────────────────────
@@ -423,13 +423,17 @@ async def create_runner(
             mode=mode,
             strategy=strategy_name,
             params_json=json.dumps(params or {}),
+            started_at=now_ist(),
         )
 
     broker: BrokerBase
     if mode == "backtest":
         broker = BacktestBroker()
+    elif mode == "live":
+        from engine.brokers.live import LiveBroker
+        broker = LiveBroker()     # real Kite REST order placement
     else:
-        broker = PaperBroker()   # paper and live share paper fills; live adds Kite REST
+        broker = PaperBroker()    # paper: simulated fills
 
     runner = EngineRunner(strategy=strategy, broker=broker, mode=mode, run_id=run.id)
 
