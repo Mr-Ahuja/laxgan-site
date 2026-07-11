@@ -10,7 +10,7 @@ class Settings(BaseSettings):
 
     app_env: str = "dev"
     base_url: str = "http://127.0.0.1:8000"
-    db_path: str = "./data/trade.db"
+    db_path: str = "./storage/trade.db"
     app_secret: str = "change-me-long-random"
     kill_token: str = "change-me-random"
     app_username: str = "mrahuja"

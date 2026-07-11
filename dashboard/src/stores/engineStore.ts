@@ -1,5 +1,17 @@
 import { create } from "zustand";
 
+// ── Types ──────────────────────────────────────────────────────────────────────
+
+export type EnginePhase =
+  | "idle"
+  | "kite_connected"
+  | "running_paper"
+  | "running_live"
+  | "running_backtest"
+  | "safe_mode"
+  | "halted"
+  | "error";
+
 export interface EngineStatus {
   running: boolean;
   mode: string | null;
@@ -7,19 +19,29 @@ export interface EngineStatus {
   run_id: number | null;
   safe_mode: boolean;
   safe_mode_reason: string | null;
+  halted: boolean;
+  halt_reason: string | null;
+  phase: EnginePhase;
+  kite_connected: boolean;
 }
 
 export interface ActivityItem {
   id: string;
   kind: string;
   payload: Record<string, unknown>;
-  ts: number; // Date.now()
+  ts: number;
 }
 
 export interface LivePosition {
   ltp: number;
   pnl: number;
   in_position: boolean;
+  token: number | null;
+  lastTickTs: string | null;
+  realisedPnl: number;
+  dailyLossHalted: boolean;
+  dailyLossLimit: number;
+  squareoffTime: string | null;
 }
 
 interface EngineState {
@@ -34,6 +56,8 @@ interface EngineState {
   clearActivity: () => void;
 }
 
+// ── Defaults ───────────────────────────────────────────────────────────────────
+
 const DEFAULT_STATUS: EngineStatus = {
   running: false,
   mode: null,
@@ -41,9 +65,23 @@ const DEFAULT_STATUS: EngineStatus = {
   run_id: null,
   safe_mode: false,
   safe_mode_reason: null,
+  halted: false,
+  halt_reason: null,
+  phase: "idle",
+  kite_connected: false,
 };
 
-const DEFAULT_POSITION: LivePosition = { ltp: 0, pnl: 0, in_position: false };
+const DEFAULT_POSITION: LivePosition = {
+  ltp: 0,
+  pnl: 0,
+  in_position: false,
+  token: null,
+  lastTickTs: null,
+  realisedPnl: 0,
+  dailyLossHalted: false,
+  dailyLossLimit: 0,
+  squareoffTime: null,
+};
 
 const ACTIVITY_EVENT_KINDS = new Set([
   "engine_started",
@@ -54,6 +92,8 @@ const ACTIVITY_EVENT_KINDS = new Set([
   "position_adopted",
   "alert",
 ]);
+
+// ── Store ──────────────────────────────────────────────────────────────────────
 
 export const useEngineStore = create<EngineState>((set) => ({
   status: DEFAULT_STATUS,
@@ -70,19 +110,25 @@ export const useEngineStore = create<EngineState>((set) => ({
   },
 
   handleEvent(kind, payload) {
-    // Live tick → update position overlay
+    // Live tick → update position overlay + risk fields
     if (kind === "tick") {
       set({
         position: {
           ltp: payload.ltp as number,
           pnl: payload.pnl as number,
           in_position: payload.in_position as boolean,
+          token: (payload.token as number) ?? null,
+          lastTickTs: (payload.ts as string) ?? null,
+          realisedPnl: (payload.realised_pnl as number) ?? 0,
+          dailyLossHalted: (payload.daily_loss_halted as boolean) ?? false,
+          dailyLossLimit: (payload.daily_loss_limit as number) ?? 0,
+          squareoffTime: (payload.squareoff_time as string) ?? null,
         },
       });
       return;
     }
 
-    // Engine lifecycle → sync status flags immediately (poll will reconcile)
+    // Engine lifecycle → optimistically sync status flags (poll will reconcile)
     if (kind === "engine_started") {
       set((s) => ({
         status: {
@@ -91,11 +137,21 @@ export const useEngineStore = create<EngineState>((set) => ({
           mode: payload.mode as string,
           strategy: payload.strategy as string,
           run_id: payload.run_id as number,
+          phase: `running_${payload.mode as string}` as EnginePhase,
         },
       }));
     }
     if (kind === "engine_stopped" || kind === "kill_switch") {
-      set((s) => ({ status: { ...s.status, running: false } }));
+      set((s) => ({
+        status: {
+          ...s.status,
+          running: false,
+          phase: (payload.reason as string) === "daily_loss_halt" ? "halted" : s.status.phase === "safe_mode" ? "safe_mode" : "idle",
+          halted: (payload.reason as string) === "daily_loss_halt",
+          halt_reason: (payload.reason as string) ?? null,
+        },
+        position: DEFAULT_POSITION,
+      }));
     }
 
     // Activity-worthy events → push to feed (cap at 50)
@@ -110,7 +166,7 @@ export const useEngineStore = create<EngineState>((set) => ({
   },
 }));
 
-// ── Singleton WS manager (lives outside React) ─────────────────────────────────
+// ── Singleton WS manager ───────────────────────────────────────────────────────
 
 let _ws: WebSocket | null = null;
 let _retryTimer: ReturnType<typeof setTimeout> | null = null;

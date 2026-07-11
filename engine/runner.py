@@ -45,13 +45,52 @@ class EngineState:
         self.run_id: int | None = None
         self.safe_mode: bool = False
         self.safe_mode_reason: str | None = None
+        self.halted: bool = False
+        self.halt_reason: str | None = None
         self.runner: EngineRunner | None = None
+        # MarketDataRuntime held here so engine_service.stop() can shut it down
+        self.market_data: object | None = None
+
+    @property
+    def phase(self) -> str:
+        """Explicit machine state exposed to the API/UI."""
+        if self.safe_mode:
+            return "safe_mode"
+        if self.halted:
+            return "halted"
+        if self.running:
+            return f"running_{self.mode or 'paper'}"
+        return "idle"
+
+    def snapshot(self) -> dict:
+        return {
+            "running": self.running,
+            "mode": self.mode,
+            "strategy": self.strategy_name,
+            "run_id": self.run_id,
+            "safe_mode": self.safe_mode,
+            "safe_mode_reason": self.safe_mode_reason,
+            "halted": self.halted,
+            "halt_reason": self.halt_reason,
+            "phase": self.phase,
+        }
+
 
 _state = EngineState()
 
 
 def get_engine_state() -> EngineState:
     return _state
+
+
+def _select_broker(mode: str) -> BrokerBase:
+    """Return the correct broker for the given mode. Extracted for testability."""
+    if mode == "backtest":
+        return BacktestBroker()
+    if mode == "live":
+        from engine.brokers.live import LiveBroker
+        return LiveBroker()
+    return PaperBroker()
 
 
 # ── Runner ─────────────────────────────────────────────────────────────────────
@@ -75,6 +114,9 @@ class EngineRunner:
         self._risk_state = RiskState()
         self._position: Position | None = None
         self._trade_id: int | None = None
+        self._pending_entry_side: str | None = None  # "BUY"/"SELL" of the in-flight entry
+        self._instrument_token: int = 0              # token of the active instrument
+        self._pending_exit_reason: str = "strategy"  # exit reason carried to fill handler
         self._stopping = asyncio.Event()
 
     # ── Public API ─────────────────────────────────────────────────────────────
@@ -112,8 +154,9 @@ class EngineRunner:
 
         strategy = self._strategy
 
-        # 1. Feed tick-mode indicators
+        # 1. Feed tick-mode indicators + track session open price / first-tick flag
         strategy._feed_tick(tick)
+        strategy._observe(tick)
 
         # 2. Process broker fills (paper/live: MARKET fills trigger here)
         fills = await self._broker.on_tick(tick)
@@ -156,13 +199,17 @@ class EngineRunner:
             if strategy._call_exit(tick, self._position):
                 await self._square_off(reason="strategy")
 
-        # 7. Publish live tick event for WebSocket
+        # 7. Publish live tick event for WebSocket (browser-facing, JSON dict)
         await bus.publish(Event("tick", {
             "token": tick.instrument_token,
             "ltp": tick.ltp,
             "ts": tick.ts.isoformat(),
             "pnl": self._position.pnl if self._position else 0.0,
             "in_position": self._position is not None,
+            "realised_pnl": self._risk_state.realised_pnl,
+            "daily_loss_halted": self._risk_state.daily_loss_halted,
+            "daily_loss_limit": self._risk_guard.max_daily_loss,
+            "squareoff_time": self._risk_guard.squareoff_time_str,
         }))
 
     async def on_candle(self, candle: CandleData) -> None:
@@ -189,8 +236,14 @@ class EngineRunner:
         self._strategy.on_stop()
         await self._broker.stop()
         await self._close_run(reason)
+
+        # Track halt vs clean stop so the API/UI can show the right phase
+        _halted = reason in ("daily_loss_halt",)
         _state.running = False
         _state.runner = None
+        if _halted:
+            _state.halted = True
+            _state.halt_reason = reason
         await bus.publish(Event("engine_stopped", {"reason": reason, "run_id": self._run_id}))
 
     async def kill(self) -> None:
@@ -280,6 +333,8 @@ class EngineRunner:
 
         symbol = self._strategy.instrument
         token = tick.instrument_token
+        self._pending_entry_side = order.side  # remember BUY/SELL for the fill → LONG/SHORT map
+        self._instrument_token = token          # store for use in exit orders
 
         # Persist trade first (CREATED order will link back)
         async with async_session() as s:
@@ -314,10 +369,11 @@ class EngineRunner:
         pos = self._position
         exit_side = "SELL" if pos.side == "LONG" else "BUY"
         so = StrategyOrder(side=exit_side, qty=pos.qty, reason=reason)
+        self._pending_exit_reason = reason  # carry through to fill handler
         await self._broker.place_order(
             so,
             symbol=self._strategy.instrument,
-            instrument_token=0,  # runner has the real token in context
+            instrument_token=self._instrument_token,
             run_id=self._run_id,
             trade_id=self._trade_id,
         )
@@ -340,7 +396,7 @@ class EngineRunner:
                         await repo.update(self._trade_id, entry_price=fill.avg_price)
                 self._position = Position(
                     trade_id=self._trade_id or -1,
-                    side="LONG" if fill.order_ref and True else "SHORT",
+                    side="LONG" if self._pending_entry_side == "BUY" else "SHORT",
                     qty=fill.filled_qty,
                     entry_price=fill.avg_price,
                     entry_time=fill.ts,
@@ -349,7 +405,7 @@ class EngineRunner:
             else:
                 # Exit fill → close position
                 pnl = self._position.pnl
-                exit_reason = "strategy"
+                exit_reason = self._pending_exit_reason
                 async with async_session() as s:
                     repo = TradeRepository(s)
                     await repo.close(
@@ -362,6 +418,7 @@ class EngineRunner:
                 self._risk_guard.record_closed_trade(self._risk_state, pnl)
                 self._position = None
                 self._trade_id = None
+                self._pending_entry_side = None
 
                 await bus.publish(Event("trade_closed", {
                     "pnl": round(pnl, 2),
@@ -392,7 +449,7 @@ class EngineRunner:
         async with async_session() as s:
             repo = RunRepository(s)
             status = "stopped" if reason in ("manual", "forced_squareoff") else "halted"
-            await repo.finish(self._run_id, status=status)
+            await repo.finish(self._run_id, status=status, stopped_at=now_ist())
 
 
 # ── Factory ───────────────────────────────────────────────────────────────────
@@ -401,6 +458,7 @@ async def create_runner(
     strategy_name: str,
     mode: str,
     params: dict[str, Any] | None = None,
+    instrument: str | None = None,
 ) -> EngineRunner:
     """Load strategy, create run in DB, wire broker, return runner ready to start()."""
     from db.base import async_session
@@ -413,20 +471,21 @@ async def create_runner(
     cls = load_strategy(strategy_name)
     strategy = instantiate(cls, params_override=params)
 
+    # Runtime instrument override — allows user to select the instrument at start time
+    # without modifying the strategy file.
+    if instrument:
+        strategy.instrument = instrument
+
     async with async_session() as s:
         repo = RunRepository(s)
         run = await repo.start(
             mode=mode,
             strategy=strategy_name,
             params_json=json.dumps(params or {}),
+            started_at=now_ist(),
         )
 
-    broker: BrokerBase
-    if mode == "backtest":
-        broker = BacktestBroker()
-    else:
-        broker = PaperBroker()   # paper and live share paper fills; live adds Kite REST
-
+    broker = _select_broker(mode)
     runner = EngineRunner(strategy=strategy, broker=broker, mode=mode, run_id=run.id)
 
     _state.running = True
@@ -434,5 +493,7 @@ async def create_runner(
     _state.strategy_name = strategy_name
     _state.run_id = run.id
     _state.safe_mode = False
+    _state.halted = False
+    _state.halt_reason = None
     _state.runner = runner
     return runner

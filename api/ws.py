@@ -23,6 +23,10 @@ from core.security import decode_token
 router = APIRouter()
 log = get_logger(__name__)
 
+# Feed events carrying raw dataclasses — consumed by the engine runner, not forwarded
+# to browsers (their payloads are not JSON-serializable).
+_INTERNAL_KINDS = frozenset({"market_tick", "market_candle"})
+
 
 @router.websocket("/ws")
 async def ws_endpoint(websocket: WebSocket) -> None:
@@ -37,6 +41,10 @@ async def ws_endpoint(websocket: WebSocket) -> None:
     log.info("ws_connected")
     try:
         async for event in bus.subscribe():
+            # Internal data-feed events carry raw dataclasses (not JSON-serializable)
+            # and are meant only for the engine runner, never the browser.
+            if event.kind in _INTERNAL_KINDS:
+                continue
             await websocket.send_json({"kind": event.kind, "payload": event.payload})
     except WebSocketDisconnect:
         log.info("ws_disconnect")
