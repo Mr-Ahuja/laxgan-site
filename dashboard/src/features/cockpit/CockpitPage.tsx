@@ -10,6 +10,7 @@ import { useEngineStore, type EnginePhase, type EngineStatus } from "../../store
 import { StartModal } from "./StartModal";
 import { PositionCard } from "./PositionCard";
 import { ActivityFeed } from "./ActivityFeed";
+import { ScheduledRunsPanel } from "./ScheduledRunsPanel";
 
 // ── Phase display config (#1) ─────────────────────────────────────────────────
 
@@ -406,6 +407,9 @@ export function CockpitPage() {
         <PositionCard runId={status.run_id} />
         <ActivityFeed />
       </div>
+
+      {/* Scheduled runs */}
+      <ScheduledRunsPanel />
 
       {/* Modals */}
       <StartModal open={startOpen} onClose={() => setStartOpen(false)} />

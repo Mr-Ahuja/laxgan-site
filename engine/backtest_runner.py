@@ -14,7 +14,7 @@ from sqlalchemy import select
 from core.clock import IST
 from core.logging import get_logger
 from db.base import async_session
-from db.models import Backtest, Run, Trade
+from db.models import Backtest, Run, Trade, TradeVar
 from engine.data.types import CandleData, TickData
 from engine.strategy.loader import instantiate, load_strategy
 from engine.strategy.position import Position
@@ -61,8 +61,8 @@ def _compute_metrics(trades: list[Trade]) -> dict:
         "profit_factor": profit_factor,
         "total_pnl": round(sum(pnls), 2),
         "max_drawdown": round(max_dd, 2),
-        "largest_win": round(max(pnls), 2),
-        "largest_loss": round(min(pnls), 2),
+        "largest_win": round(max(wins), 2) if wins else None,
+        "largest_loss": round(min(losses), 2) if losses else None,
     }
 
 
@@ -107,6 +107,7 @@ async def run_backtest(backtest_id: int) -> None:
                 mode="backtest",
                 strategy=bt.strategy,
                 params_json=bt.params_json or "{}",
+                instrument=bt.symbol,
                 started_at=datetime.now(UTC),
                 status="running",
             )
@@ -155,7 +156,7 @@ async def run_backtest(backtest_id: int) -> None:
                 # close. NOTE: close-only ticks → intrabar stop precision is approximate
                 # (a stop touched and recovered within the bar is not seen).
                 tick = TickData(
-                    instrument_token=0,
+                    instrument_token=instrument_token,
                     ts=candle.ts,
                     ltp=candle.close,
                     qty=0,
@@ -167,25 +168,25 @@ async def run_backtest(backtest_id: int) -> None:
                 if position is None:
                     order = strategy._call_entry(tick)
                     if order:
-                        side = "LONG" if order.side == "BUY" else "SHORT"
-                        # Record in DB and open position
+                        direction = "LONG" if order.side == "BUY" else "SHORT"
                         trade = Trade(
                             run_id=run_id,
                             symbol=str(bt.symbol),
-                            instrument_token=0,
+                            instrument_token=instrument_token,
                             side=order.side,
                             qty=order.qty,
                             mode="backtest",
                             entry_price=candle.close,
                             entry_at=candle.ts,
                             status="open",
+                            direction=direction,
                         )
                         session.add(trade)
                         await session.flush()
                         trade_id = trade.id
                         position = Position(
                             trade_id=trade_id,
-                            side=side,
+                            side=direction,
                             qty=order.qty,
                             entry_price=candle.close,
                             entry_time=candle.ts,
@@ -194,22 +195,44 @@ async def run_backtest(backtest_id: int) -> None:
                 else:
                     position.update_ltp(candle.close)
                     strategy._call_on_tick(tick, position)
+
+                    # Persist ratchet state snapshot whenever pos.vars changed
+                    if position.vars._dirty:
+                        position.vars.mark_clean()
+                        tv = TradeVar(
+                            trade_id=trade_id,
+                            ts=candle.ts,
+                            vars_json=json.dumps(dict(position.vars)),
+                        )
+                        session.add(tv)
+
+                    exit_reason: str | None = None
                     should_exit = strategy._call_exit(tick, position)
+                    if should_exit:
+                        exit_reason = "trailing_reversal"
 
                     # Risk backstop — 15:15 IST forced exit
                     if not should_exit:
                         ist_time = candle.ts.astimezone(IST).time()
                         if ist_time >= _SQUAREOFF:
                             should_exit = True
+                            exit_reason = "forced_squareoff"
 
                     if should_exit and trade_id is not None:
                         trade = await session.get(Trade, trade_id)
                         if trade:
                             trade.exit_price = candle.close
                             trade.exit_at = candle.ts
-                            trade.pnl = round(position.pnl, 2)  # LONG/SHORT-aware
+                            trade.pnl = round(position.pnl, 2)
                             trade.status = "closed"
-                            trade.exit_reason = "strategy"
+                            trade.exit_reason = exit_reason or "strategy"
+                            # Copy final ratchet summary fields if available
+                            vars_snap = dict(position.vars)
+                            trade.opening_reference = vars_snap.get("opening_reference")
+                            trade.opening_reference_source = vars_snap.get("opening_reference_source")
+                            trade.best_favourable_pct = vars_snap.get("best_favourable_pct")
+                            trade.highest_milestone_pct = vars_snap.get("current_milestone_pct")
+                            trade.protected_move_pct_at_exit = vars_snap.get("protected_move_pct")
                         position = None
                         trade_id = None
 
@@ -222,9 +245,14 @@ async def run_backtest(backtest_id: int) -> None:
                 if trade:
                     trade.exit_price = last_price
                     trade.exit_at = candle.ts if raw_candles else datetime.now(UTC)
-                    trade.pnl = round(position.pnl, 2)  # LONG/SHORT-aware
+                    trade.pnl = round(position.pnl, 2)
                     trade.status = "closed"
                     trade.exit_reason = "forced_squareoff"
+                    vars_snap = dict(position.vars)
+                    trade.opening_reference = vars_snap.get("opening_reference")
+                    trade.best_favourable_pct = vars_snap.get("best_favourable_pct")
+                    trade.highest_milestone_pct = vars_snap.get("current_milestone_pct")
+                    trade.protected_move_pct_at_exit = vars_snap.get("protected_move_pct")
 
             run.stopped_at = datetime.now(UTC)
             run.status = "stopped"

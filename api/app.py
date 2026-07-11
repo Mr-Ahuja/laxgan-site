@@ -61,8 +61,14 @@ async def _lifespan(app: FastAPI):  # noqa: ANN001
 
     # Start Telegram alert subscriber (runs in background, never blocks)
     alert_task = asyncio.ensure_future(run_alert_subscriber())
+
+    # Start the scheduled-run watcher (checks every 60 s for due schedules)
+    from services.scheduler_service import run_scheduler_loop
+    scheduler_task = asyncio.ensure_future(run_scheduler_loop())
+
     yield
     alert_task.cancel()
+    scheduler_task.cancel()
 
 
 def create_app() -> FastAPI:

@@ -34,20 +34,22 @@ async def start_engine(
     strategy_name: str,
     mode: str,
     params: dict[str, Any] | None,
+    instrument: str | None = None,
+    execution_mode: str = "tick",
     session: AsyncSession,
     background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
     """Create and start a new engine run; fire the event loop as a background task."""
     from engine.runner import create_runner, get_engine_state
 
-    runner = await create_runner(strategy_name, mode, params)
+    runner = await create_runner(strategy_name, mode, params, instrument=instrument)
     await runner.start()
 
     # Wire live market data for paper/live (not needed for backtest)
     mdr = None
     if mode != "backtest":
         try:
-            mdr = await _start_market_data(runner, mode)
+            mdr = await _start_market_data(runner, mode, execution_mode=execution_mode)
         except RuntimeError as exc:
             log.warning("market_data_unavailable", error=str(exc))
             # Paper mode can still run without a live ticker (manual tick injection etc.)
@@ -59,7 +61,39 @@ async def start_engine(
     return {"started": True, "run_id": state.run_id, "mode": mode}
 
 
-async def _start_market_data(runner: object, mode: str) -> object | None:
+async def start_engine_detached(
+    *,
+    strategy_name: str,
+    mode: str,
+    params: dict[str, Any] | None,
+    instrument: str | None = None,
+    execution_mode: str = "tick",
+) -> dict[str, Any]:
+    """Like start_engine but fired from a background task (no HTTP/BackgroundTasks context).
+
+    Uses asyncio.ensure_future to spin up the run loop instead of FastAPI BackgroundTasks.
+    Called by the scheduler service when a scheduled run's date arrives.
+    """
+    from engine.runner import create_runner, get_engine_state
+
+    runner = await create_runner(strategy_name, mode, params, instrument=instrument)
+    await runner.start()
+
+    mdr = None
+    if mode != "backtest":
+        try:
+            mdr = await _start_market_data(runner, mode, execution_mode=execution_mode)
+        except RuntimeError as exc:
+            log.warning("market_data_unavailable", error=str(exc))
+
+    state = get_engine_state()
+    state.market_data = mdr
+
+    asyncio.ensure_future(_run_loop(runner, mdr))
+    return {"started": True, "run_id": state.run_id, "mode": mode}
+
+
+async def _start_market_data(runner: object, mode: str, execution_mode: str = "tick") -> object | None:
     """Resolve instrument token and start the MarketDataRuntime."""
     from engine.market_data import MarketDataRuntime
     from engine.runner import EngineRunner
@@ -78,7 +112,8 @@ async def _start_market_data(runner: object, mode: str) -> object | None:
         ) from exc
 
     loop = asyncio.get_event_loop()
-    mdr = MarketDataRuntime(token, timeframe)
+    tick_only = execution_mode == "tick"
+    mdr = MarketDataRuntime(token, timeframe, tick_only=tick_only)
     await mdr.start(loop)
     return mdr
 
@@ -255,7 +290,27 @@ async def preflight_checks(
 
 # ── Strategy profile (#8) ──────────────────────────────────────────────────────
 
+def _json_safe(obj: Any) -> Any:
+    """Recursively convert non-JSON-serializable values to safe equivalents.
+
+    param_schema values often contain Python type objects (int, float, type(None))
+    which Pydantic's dump_json cannot serialize. This converts them to strings.
+    """
+    from decimal import Decimal
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        safe = [_json_safe(v) for v in obj]
+        return safe[0] if isinstance(obj, tuple) and len(safe) == 1 else safe
+    if isinstance(obj, type):
+        return "null" if obj is type(None) else obj.__name__
+    if isinstance(obj, Decimal):
+        return float(obj)
+    return obj
+
+
 def strategy_profile(strategy_name: str) -> dict[str, Any]:
     from engine.strategy.loader import load_strategy
     cls = load_strategy(strategy_name)
-    return {"name": strategy_name, **cls.profile()}
+    raw = {"name": strategy_name, **cls.profile()}
+    return _json_safe(raw)

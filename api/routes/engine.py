@@ -32,12 +32,23 @@ class EngineStartIn(BaseModel):
     strategy: str
     mode: str = "paper"
     params: dict[str, Any] = {}
+    instrument: str | None = None       # optional runtime instrument override (e.g. "NSE:SBIN")
+    execution_mode: str = "tick"        # "tick" | "candle"
 
 
 class ReconcileAdoptIn(BaseModel):
     side: str
     qty: int
     avg_price: float
+
+
+class ScheduleIn(BaseModel):
+    strategy: str
+    instrument: str | None = None
+    mode: str = "paper"
+    params: dict[str, Any] = {}
+    scheduled_date: str             # YYYY-MM-DD
+    execution_mode: str = "tick"    # "tick" | "candle"
 
 
 # ── Strategy discovery ─────────────────────────────────────────────────────────
@@ -124,6 +135,8 @@ async def engine_start(
         strategy_name=body.strategy,
         mode=body.mode,
         params=body.params or None,
+        instrument=body.instrument or None,
+        execution_mode=body.execution_mode,
         session=session,
         background_tasks=background_tasks,
     )
@@ -200,6 +213,58 @@ async def engine_resume(
         raise AppValidationError("Engine is not in SAFE mode.")
     await s.runner.reconcile_resume()
     return ApiResponse(data={"resumed": True})
+
+
+# ── Scheduled runs ─────────────────────────────────────────────────────────────
+
+@router.post("/schedule")
+async def engine_schedule_create(
+    body: ScheduleIn,
+    user: str = Depends(current_user),
+    _csrf: None = Depends(require_csrf),
+) -> ApiResponse:
+    import re
+    from core.clock import now_ist
+    from services.scheduler_service import create_schedule
+
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", body.scheduled_date):
+        raise AppValidationError("scheduled_date must be YYYY-MM-DD")
+    today = now_ist().strftime("%Y-%m-%d")
+    if body.scheduled_date < today:
+        raise AppValidationError("scheduled_date cannot be in the past")
+    if body.mode not in ("paper", "live"):
+        raise AppValidationError(f"Invalid mode: {body.mode!r}. Scheduled runs support paper and live only.")
+
+    sr = await create_schedule(
+        strategy=body.strategy,
+        instrument=body.instrument or None,
+        mode=body.mode,
+        params=body.params,
+        scheduled_date=body.scheduled_date,
+        execution_mode=body.execution_mode,
+    )
+    return ApiResponse(data={"id": sr.id, "scheduled_date": sr.scheduled_date, "status": sr.status})
+
+
+@router.get("/schedules")
+async def engine_schedules_list(
+    user: str = Depends(current_user),
+) -> ApiResponse:
+    from services.scheduler_service import list_schedules
+    return ApiResponse(data=await list_schedules())
+
+
+@router.delete("/schedules/{schedule_id}")
+async def engine_schedule_cancel(
+    schedule_id: int,
+    user: str = Depends(current_user),
+    _csrf: None = Depends(require_csrf),
+) -> ApiResponse:
+    from services.scheduler_service import cancel_schedule
+    ok = await cancel_schedule(schedule_id)
+    if not ok:
+        raise AppValidationError("Schedule not found or already triggered.")
+    return ApiResponse(data={"cancelled": True})
 
 
 # ── Trade data queries ─────────────────────────────────────────────────────────

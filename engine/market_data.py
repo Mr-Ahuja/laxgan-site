@@ -22,19 +22,28 @@ log = get_logger(__name__)
 
 
 class MarketDataRuntime:
-    """Manages live market data for one instrument and timeframe."""
+    """Manages live market data for one instrument and timeframe.
 
-    def __init__(self, instrument_token: int, timeframe: str) -> None:
+    tick_only=True: subscribe to raw ticks only — no candle aggregation.
+        Strategy on_tick() fires on every price update; on_candle() never fires.
+    tick_only=False (default): also aggregate ticks into candles and emit
+        market_candle events. Use for indicator-driven candle-signal strategies.
+    """
+
+    def __init__(self, instrument_token: int, timeframe: str, tick_only: bool = False) -> None:
         self._token = instrument_token
         self._timeframe = timeframe
-        self._aggregator = MultiAggregator()
-        self._aggregator.register(instrument_token, timeframe)
+        self._tick_only = tick_only
+        self._aggregator: MultiAggregator | None = None
+        if not tick_only:
+            self._aggregator = MultiAggregator()
+            self._aggregator.register(instrument_token, timeframe)
         self._ticker: object | None = None
         self._feed_task: asyncio.Task | None = None  # type: ignore[type-arg]
         self._running = False
 
     async def start(self, loop: asyncio.AbstractEventLoop) -> None:
-        """Connect KiteTicker and start the aggregator feed loop."""
+        """Connect KiteTicker and (if not tick_only) start the aggregator feed loop."""
         from engine.data.ticker import EngineTicker
         from integrations.kite.client import get_kite
 
@@ -52,8 +61,14 @@ class MarketDataRuntime:
         self._ticker.subscribe([self._token])  # type: ignore[union-attr]
         self._ticker.start()  # type: ignore[union-attr]
         self._running = True
-        self._feed_task = asyncio.ensure_future(self._aggregate_loop(), loop=loop)
-        log.info("market_data_started", token=self._token, timeframe=self._timeframe)
+        if not self._tick_only:
+            self._feed_task = asyncio.ensure_future(self._aggregate_loop(), loop=loop)
+        log.info(
+            "market_data_started",
+            token=self._token,
+            timeframe=self._timeframe,
+            tick_only=self._tick_only,
+        )
 
     async def stop(self) -> None:
         """Disconnect ticker and cancel the aggregator loop."""

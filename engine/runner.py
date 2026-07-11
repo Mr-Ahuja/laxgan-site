@@ -115,6 +115,8 @@ class EngineRunner:
         self._position: Position | None = None
         self._trade_id: int | None = None
         self._pending_entry_side: str | None = None  # "BUY"/"SELL" of the in-flight entry
+        self._instrument_token: int = 0              # token of the active instrument
+        self._pending_exit_reason: str = "strategy"  # exit reason carried to fill handler
         self._stopping = asyncio.Event()
 
     # ── Public API ─────────────────────────────────────────────────────────────
@@ -332,6 +334,7 @@ class EngineRunner:
         symbol = self._strategy.instrument
         token = tick.instrument_token
         self._pending_entry_side = order.side  # remember BUY/SELL for the fill → LONG/SHORT map
+        self._instrument_token = token          # store for use in exit orders
 
         # Persist trade first (CREATED order will link back)
         async with async_session() as s:
@@ -366,10 +369,11 @@ class EngineRunner:
         pos = self._position
         exit_side = "SELL" if pos.side == "LONG" else "BUY"
         so = StrategyOrder(side=exit_side, qty=pos.qty, reason=reason)
+        self._pending_exit_reason = reason  # carry through to fill handler
         await self._broker.place_order(
             so,
             symbol=self._strategy.instrument,
-            instrument_token=0,  # runner has the real token in context
+            instrument_token=self._instrument_token,
             run_id=self._run_id,
             trade_id=self._trade_id,
         )
@@ -401,7 +405,7 @@ class EngineRunner:
             else:
                 # Exit fill → close position
                 pnl = self._position.pnl
-                exit_reason = "strategy"
+                exit_reason = self._pending_exit_reason
                 async with async_session() as s:
                     repo = TradeRepository(s)
                     await repo.close(
@@ -454,6 +458,7 @@ async def create_runner(
     strategy_name: str,
     mode: str,
     params: dict[str, Any] | None = None,
+    instrument: str | None = None,
 ) -> EngineRunner:
     """Load strategy, create run in DB, wire broker, return runner ready to start()."""
     from db.base import async_session
@@ -465,6 +470,11 @@ async def create_runner(
 
     cls = load_strategy(strategy_name)
     strategy = instantiate(cls, params_override=params)
+
+    # Runtime instrument override — allows user to select the instrument at start time
+    # without modifying the strategy file.
+    if instrument:
+        strategy.instrument = instrument
 
     async with async_session() as s:
         repo = RunRepository(s)

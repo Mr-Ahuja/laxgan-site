@@ -56,6 +56,8 @@ class Run(Base):
     mode: Mapped[str] = mapped_column(String(16))          # live | paper | backtest
     strategy: Mapped[str] = mapped_column(String(128))     # module.ClassName
     params_json: Mapped[str] = mapped_column(Text, default="{}")
+    instrument: Mapped[str | None] = mapped_column(String(32), nullable=True)  # e.g. "NSE:SBIN"
+    session_date: Mapped[str | None] = mapped_column(String(10), nullable=True)  # YYYY-MM-DD IST
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="running")
@@ -86,6 +88,14 @@ class Trade(Base):
     status: Mapped[str] = mapped_column(String(16), default="open")       # open | closed | cancelled
     exit_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # strategy | forced_squareoff | daily_loss | kill_switch | error | manual
+    # ── Open Drive Trailing extended fields ──────────────────────────────────
+    direction: Mapped[str | None] = mapped_column(String(8), nullable=True)   # LONG | SHORT
+    opening_reference: Mapped[float | None] = mapped_column(Float, nullable=True)
+    opening_reference_source: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    best_favourable_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    highest_milestone_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    protected_move_pct_at_exit: Mapped[float | None] = mapped_column(Float, nullable=True)
+    entry_deviation_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class Order(Base):
@@ -228,3 +238,55 @@ class Instrument(Base):
         UniqueConstraint("exchange", "tradingsymbol", name="uq_instrument_exch_symbol"),
         Index("ix_instrument_search", "exchange", "tradingsymbol"),
     )
+
+
+# ── Scheduled runs ────────────────────────────────────────────────────────────
+
+class ScheduledRun(Base):
+    """A strategy run queued to auto-start at 09:15 IST on a specific trading date."""
+
+    __tablename__ = "scheduled_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    strategy: Mapped[str] = mapped_column(String(128))
+    instrument: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    mode: Mapped[str] = mapped_column(String(16))               # paper | live
+    params_json: Mapped[str] = mapped_column(Text, default="{}")
+    scheduled_date: Mapped[str] = mapped_column(String(10))     # YYYY-MM-DD IST
+    execution_mode: Mapped[str] = mapped_column(String(16), default="tick")  # tick | candle
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    # pending | triggered | cancelled | failed
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    triggered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)   # populated on trigger
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)       # error message on failure
+
+
+# ── Strategy audit events (Open Drive Trailing + future strategies) ────────────
+
+class StrategyEvent(Base):
+    """One row per significant strategy state transition for auditability.
+
+    Written by strategies on arm, ratchet advance, exit, session skip, etc.
+    Not written on every tick — only on state-changing events.
+    """
+
+    __tablename__ = "strategy_events"
+    __table_args__ = (
+        Index("ix_strategy_events_run_ts", "run_id", "ts"),
+        Index("ix_strategy_events_trade_ts", "trade_id", "ts"),
+        Index("ix_strategy_events_type_ts", "event_type", "ts"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    trade_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    event_type: Mapped[str] = mapped_column(String(48))
+    # open_captured | entry_submitted | entry_filled | trailing_armed |
+    # ratchet_advanced | exit_triggered | exit_filled | session_skipped |
+    # data_stale | error
+    phase: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    exchange_ts: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ltp: Mapped[float | None] = mapped_column(Float, nullable=True)
+    payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
