@@ -7,17 +7,21 @@ while the paper/live engine is idle.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 
 from sqlalchemy import select
 
+from core.clock import IST
 from core.logging import get_logger
 from db.base import async_session
-from db.models import Backtest, Run, Trade
-from engine.brokers.backtest import BacktestBroker
-from engine.data.types import CandleData
+from db.models import Backtest, Run, Trade, TradeVar
+from engine.data.types import CandleData, TickData
 from engine.strategy.loader import instantiate, load_strategy
-from integrations.kite.historical import fetch_candles
+from engine.strategy.position import Position
+from integrations.kite.historical import fetch_candles, resolve_token
+
+# IST end-of-session forced square-off (matches engine RiskGuard default)
+_SQUAREOFF = time(15, 15)
 
 log = get_logger(__name__)
 
@@ -57,8 +61,8 @@ def _compute_metrics(trades: list[Trade]) -> dict:
         "profit_factor": profit_factor,
         "total_pnl": round(sum(pnls), 2),
         "max_drawdown": round(max_dd, 2),
-        "largest_win": round(max(pnls), 2),
-        "largest_loss": round(min(pnls), 2),
+        "largest_win": round(max(wins), 2) if wins else None,
+        "largest_loss": round(min(losses), 2) if losses else None,
     }
 
 
@@ -77,9 +81,19 @@ async def run_backtest(backtest_id: int) -> None:
 
             params = json.loads(bt.params_json or "{}")
 
+            # Rehydrate the shared Kite client from the stored token if this process
+            # hasn't primed it yet (e.g. after a restart) — keeps the historical fetch
+            # consistent with what /kite/status shows in the header.
+            from services import kite_service
+            if not await kite_service.ensure_client(session):
+                raise RuntimeError("Kite not connected — log in via the dashboard first.")
+
+            # Accept a numeric token or a symbol name (e.g. "KOTAKBANK" / "NSE:KOTAKBANK").
+            instrument_token = await resolve_token(bt.symbol)
+
             # ── Fetch historical candles ─────────────────────────────────────
             raw_candles = await fetch_candles(
-                instrument_token=int(bt.symbol.split(":")[1]) if ":" in bt.symbol else int(bt.symbol),
+                instrument_token=instrument_token,
                 from_date=bt.date_from,
                 to_date=bt.date_to,
                 interval=bt.timeframe,
@@ -93,6 +107,7 @@ async def run_backtest(backtest_id: int) -> None:
                 mode="backtest",
                 strategy=bt.strategy,
                 params_json=bt.params_json or "{}",
+                instrument=bt.symbol,
                 started_at=datetime.now(UTC),
                 status="running",
             )
@@ -100,17 +115,17 @@ async def run_backtest(backtest_id: int) -> None:
             await session.flush()  # get run.id
             run_id = run.id
 
-            # ── Build minimal engine components ──────────────────────────────
+            # ── Build the strategy ───────────────────────────────────────────
+            # This is a close-price simulator: entries/exits are booked at each
+            # candle's close (no broker fill queue). Intrabar precision is therefore
+            # approximate — see docs/06-backtest.md.
             cls = load_strategy(bt.strategy)
             strategy = instantiate(cls, params_override=params)
             strategy._run_id = run_id
             strategy._mode = "backtest"
 
-            broker = BacktestBroker(run_id=run_id)
-
             strategy.on_start()
             strategy._reset_session_indicators()
-            await broker.start()
 
             position = None
             trade_id = None
@@ -124,7 +139,7 @@ async def run_backtest(backtest_id: int) -> None:
                     ts = ts.replace(tzinfo=UTC)
 
                 candle = CandleData(
-                    instrument_token=bt.symbol,
+                    instrument_token=instrument_token,
                     timeframe=bt.timeframe,
                     ts=ts,
                     open=float(raw["open"]),
@@ -136,61 +151,88 @@ async def run_backtest(backtest_id: int) -> None:
                 )
 
                 strategy._feed_candle(candle)
-                fills = await broker.on_candle(candle)
 
-                # Handle fills (simplified — no DB writes during backtest loop)
-                for fill in fills:
-                    log.debug("backtest_fill", ref=fill.order_ref, state=fill.state)
+                # The hooks expect a TickData (with .ltp); synthesize one at the bar
+                # close. NOTE: close-only ticks → intrabar stop precision is approximate
+                # (a stop touched and recovered within the bar is not seen).
+                tick = TickData(
+                    instrument_token=instrument_token,
+                    ts=candle.ts,
+                    ltp=candle.close,
+                    qty=0,
+                    volume=int(raw["volume"]),
+                )
+                strategy._observe(tick)
 
                 # Strategy hooks
                 if position is None:
-                    order = strategy._call_entry(candle)
+                    order = strategy._call_entry(tick)
                     if order:
-                        # Record in DB and open position
-                        from engine.strategy.position import Position
+                        direction = "LONG" if order.side == "BUY" else "SHORT"
                         trade = Trade(
                             run_id=run_id,
                             symbol=str(bt.symbol),
-                            instrument_token=0,
+                            instrument_token=instrument_token,
                             side=order.side,
                             qty=order.qty,
                             mode="backtest",
                             entry_price=candle.close,
                             entry_at=candle.ts,
                             status="open",
+                            direction=direction,
                         )
                         session.add(trade)
                         await session.flush()
                         trade_id = trade.id
                         position = Position(
                             trade_id=trade_id,
-                            side=order.side,
+                            side=direction,
                             qty=order.qty,
                             entry_price=candle.close,
-                            entry_at=candle.ts,
+                            entry_time=candle.ts,
+                            mode="backtest",
                         )
                 else:
                     position.update_ltp(candle.close)
-                    strategy._call_on_tick(candle, position)
-                    should_exit = strategy._call_exit(candle, position)
+                    strategy._call_on_tick(tick, position)
 
-                    # Risk backstop — 15:15 forced exit (check by time)
+                    # Persist ratchet state snapshot whenever pos.vars changed
+                    if position.vars._dirty:
+                        position.vars.mark_clean()
+                        tv = TradeVar(
+                            trade_id=trade_id,
+                            ts=candle.ts,
+                            vars_json=json.dumps(dict(position.vars)),
+                        )
+                        session.add(tv)
+
+                    exit_reason: str | None = None
+                    should_exit = strategy._call_exit(tick, position)
+                    if should_exit:
+                        exit_reason = "trailing_reversal"
+
+                    # Risk backstop — 15:15 IST forced exit
                     if not should_exit:
-                        candle_time = candle.ts.astimezone(UTC)
-                        if candle_time.hour >= 15 and candle_time.minute >= 15:
+                        ist_time = candle.ts.astimezone(IST).time()
+                        if ist_time >= _SQUAREOFF:
                             should_exit = True
+                            exit_reason = "forced_squareoff"
 
                     if should_exit and trade_id is not None:
                         trade = await session.get(Trade, trade_id)
                         if trade:
-                            pnl = (candle.close - position.entry_price) * position.qty
-                            if position.side == "SELL":
-                                pnl = -pnl
                             trade.exit_price = candle.close
                             trade.exit_at = candle.ts
-                            trade.pnl = round(pnl, 2)
+                            trade.pnl = round(position.pnl, 2)
                             trade.status = "closed"
-                            trade.exit_reason = "strategy"
+                            trade.exit_reason = exit_reason or "strategy"
+                            # Copy final ratchet summary fields if available
+                            vars_snap = dict(position.vars)
+                            trade.opening_reference = vars_snap.get("opening_reference")
+                            trade.opening_reference_source = vars_snap.get("opening_reference_source")
+                            trade.best_favourable_pct = vars_snap.get("best_favourable_pct")
+                            trade.highest_milestone_pct = vars_snap.get("current_milestone_pct")
+                            trade.protected_move_pct_at_exit = vars_snap.get("protected_move_pct")
                         position = None
                         trade_id = None
 
@@ -198,16 +240,19 @@ async def run_backtest(backtest_id: int) -> None:
             if position and trade_id:
                 last = raw_candles[-1]
                 last_price = float(last["close"])
+                position.update_ltp(last_price)
                 trade = await session.get(Trade, trade_id)
                 if trade:
-                    pnl = (last_price - position.entry_price) * position.qty
-                    if position.side == "SELL":
-                        pnl = -pnl
                     trade.exit_price = last_price
                     trade.exit_at = candle.ts if raw_candles else datetime.now(UTC)
-                    trade.pnl = round(pnl, 2)
+                    trade.pnl = round(position.pnl, 2)
                     trade.status = "closed"
                     trade.exit_reason = "forced_squareoff"
+                    vars_snap = dict(position.vars)
+                    trade.opening_reference = vars_snap.get("opening_reference")
+                    trade.best_favourable_pct = vars_snap.get("best_favourable_pct")
+                    trade.highest_milestone_pct = vars_snap.get("current_milestone_pct")
+                    trade.protected_move_pct_at_exit = vars_snap.get("protected_move_pct")
 
             run.stopped_at = datetime.now(UTC)
             run.status = "stopped"

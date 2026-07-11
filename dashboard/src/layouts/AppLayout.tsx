@@ -7,6 +7,7 @@ import { Brand } from "../components/Brand";
 import { ThemeToggle } from "../components/ThemeToggle";
 import { Watchlist } from "../components/Watchlist";
 import { Badge } from "../components/ui/Badge";
+import { useLeftRail } from "../contexts/LeftRailContext";
 
 interface KiteStatus {
   connected: boolean;
@@ -19,19 +20,11 @@ const navItems = [
   { to: "/history", label: "Orders" },
   { to: "/analytics", label: "Analytics" },
   { to: "/backtest", label: "Backtest" },
+  { to: "/strategies", label: "Strategies" },
   { to: "/docs", label: "Docs" },
   { to: "/settings", label: "Settings" },
 ];
 
-function IndexPill({ name }: { name: string }) {
-  // Placeholder until the live feed lands (Task 03).
-  return (
-    <span className="hidden items-center gap-1.5 lg:inline-flex" title="Live values arrive with the tick feed (Task 03)">
-      <span className="text-2xs font-medium text-ink-muted">{name}</span>
-      <span className="num text-xs text-ink-soft">—</span>
-    </span>
-  );
-}
 
 function ProfileMenu() {
   const navigate = useNavigate();
@@ -86,6 +79,7 @@ export function AppLayout({
   rail?: boolean;
   noPad?: boolean;
 }) {
+  const { railContent } = useLeftRail();
   const { data: kite } = useQuery({
     queryKey: ["kite-status"],
     queryFn: () => apiGet<KiteStatus>("/kite/status"),
@@ -97,11 +91,6 @@ export function AppLayout({
       {/* ── Top navigation ─────────────────────────────────────────────── */}
       <header className="flex h-12 shrink-0 items-center gap-4 border-b border-line bg-surface px-4">
         <Brand />
-        <div className="ml-2 flex items-center gap-4 border-l border-line pl-4">
-          <IndexPill name="NIFTY 50" />
-          <IndexPill name="SENSEX" />
-        </div>
-
         <nav className="ml-auto flex items-center gap-1">
           {navItems.map((item) => (
             <NavLink
@@ -138,7 +127,7 @@ export function AppLayout({
 
       {/* ── Workspace ──────────────────────────────────────────────────── */}
       <div className="flex min-h-0 flex-1">
-        {rail && <Watchlist />}
+        {rail && (railContent != null ? railContent : <Watchlist />)}
         <main className={`min-w-0 flex-1 overflow-y-auto ${noPad ? "" : "p-4"}`}>{children}</main>
       </div>
     </div>

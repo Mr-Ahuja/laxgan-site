@@ -15,7 +15,9 @@ from typing import Any
 @dataclass
 class Event:
     kind: str
-    payload: dict[str, Any] = field(default_factory=dict)
+    # Internal events carry typed dataclass payloads (MarketTickPayload, etc.).
+    # Browser-facing events carry plain dicts for zero-cost JSON serialisation.
+    payload: Any = field(default_factory=dict)
 
 
 class EventBus:
